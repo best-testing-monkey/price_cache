@@ -1422,7 +1422,9 @@ def _df_from_db(
     df = pd.DataFrame(rows, columns=[
         "Date", "Open", "High", "Low", "Close",
         "Volume", "Dividends", "Stock Splits", "market_cap"])
-    df["Date"] = pd.to_datetime(df["Date"]).dt.tz_localize("America/New_York")
+    df["Date"] = pd.to_datetime(df["Date"]).dt.tz_localize(
+        "America/New_York", nonexistent="shift_forward", ambiguous="infer"
+    )
     df.set_index("Date", inplace=True)
     return df
 
@@ -1618,7 +1620,9 @@ def fetch_bars_bulk_from_local(
                 df = pd.DataFrame(rows, columns=["datetime", "open", "high", "low", "close", "volume"])
                 df["datetime"] = (
                     pd.to_datetime(df["datetime"])
-                    .dt.tz_localize("America/New_York")
+                    .dt.tz_localize(
+                        "America/New_York", nonexistent="shift_forward", ambiguous="infer"
+                    )
                     .dt.tz_convert("UTC")
                 )
                 df = df.sort_values("datetime").reset_index(drop=True)

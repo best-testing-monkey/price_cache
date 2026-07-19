@@ -98,6 +98,17 @@ DB_PATH = os.path.join("data", "yfd_prices.db")
 POSTGRES_URL = ""
 """PostgreSQL connection URL.  Set via ``config.json`` or :func:`reconfigure_from_config`."""
 
+NO_DATA_TTL_SECONDS = 3600
+"""TTL (seconds) for ``no_data_tickers`` markers before they're treated as stale.
+
+Provider outages (rate limits, a flaky endpoint, one bad day) are usually
+transient. Without a TTL, a single failed fetch permanently blacklists a
+ticker in ``get_price_data`` even after the provider recovers and the local
+DB already has cached prices for it — a marker written once poisons every
+future call forever. Expired markers are purged lazily (self-healing) the
+next time they're read, so no migration or background job is needed.
+"""
+
 # Default to remote PostgreSQL; call configure(remote=False) for local SQLite.
 _remote_mode: bool = True
 _local_mirror_path: str | None = None  # when set alongside remote=True, enables 3-tier cache
@@ -650,6 +661,36 @@ def _covered_intervals(
     return merged
 
 
+_RE_DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _no_data_marker_expired(noted_at: str | None) -> bool:
+    """Return True if a ``no_data_tickers.noted_at`` value should be treated as stale.
+
+    A marker is considered expired (and eligible for lazy deletion) when:
+      - ``noted_at`` is missing or fails to parse as a timestamp, or
+      - it's a legacy bare ``YYYY-MM-DD`` date (predates the TTL mechanism —
+        these carry no time-of-day, so we can't know their true age and
+        always treat them as stale), or
+      - it parses fine but is older than :data:`NO_DATA_TTL_SECONDS`.
+
+    All comparisons are done in Python (not SQL) so SQLite and PostgreSQL
+    behave identically.
+    """
+    if not noted_at:
+        return True
+    if _RE_DATE_ONLY.match(noted_at):
+        return True
+    try:
+        parsed = datetime.datetime.fromisoformat(noted_at)
+    except ValueError:
+        return True
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+    age_seconds = (datetime.datetime.now(datetime.timezone.utc) - parsed).total_seconds()
+    return age_seconds >= NO_DATA_TTL_SECONDS
+
+
 def _ticker_delisted(
         conn: sqlite3.Connection | _PGConn | None,
         ticker: str,
@@ -660,7 +701,16 @@ def _ticker_delisted(
         "SELECT ticker, noted_at FROM no_data_tickers where ticker=?",
         (ticker,),
     ).fetchall()
-    return len(rows) > 0
+    if not rows:
+        return False
+    noted_at = rows[0][1]
+    if _no_data_marker_expired(noted_at):
+        # Self-heal: purge the stale/legacy marker so the ticker becomes
+        # fetchable again instead of staying poisoned forever.
+        conn.execute("DELETE FROM no_data_tickers WHERE ticker=?", (ticker,))
+        conn.commit()
+        return False
+    return True
 
 
 def _compute_gaps(
@@ -1373,7 +1423,7 @@ def _mark_no_data(conn: sqlite3.Connection | _PGConn | None, ticker: str) -> Non
         return
     conn.execute(
         "INSERT OR IGNORE INTO no_data_tickers (ticker, noted_at) VALUES (?, ?)",
-        (ticker, datetime.date.today().isoformat()),
+        (ticker, datetime.datetime.now(datetime.timezone.utc).isoformat()),
     )
     conn.commit()
 
@@ -1541,12 +1591,25 @@ def fetch_bars_bulk_from_local(
     ph = ",".join("?" * len(tickers))
     iv = 1440  # daily
 
-    # Query 1 — delisted / no-data tickers
-    delisted: set[str] = {
-        r[0] for r in local_conn.execute(
-            f"SELECT ticker FROM no_data_tickers WHERE ticker IN ({ph})", tickers,
-        ).fetchall()
-    }
+    # Query 1 — delisted / no-data tickers.  Expired / legacy date-only
+    # markers are purged on sight (same TTL rule as _ticker_delisted) so a
+    # transient provider outage doesn't permanently poison a ticker here too.
+    nd_rows = local_conn.execute(
+        f"SELECT ticker, noted_at FROM no_data_tickers WHERE ticker IN ({ph})", tickers,
+    ).fetchall()
+    delisted: set[str] = set()
+    _expired_nd_tickers: list[str] = []
+    for _nd_ticker, _nd_noted_at in nd_rows:
+        if _no_data_marker_expired(_nd_noted_at):
+            _expired_nd_tickers.append(_nd_ticker)
+        else:
+            delisted.add(_nd_ticker)
+    if _expired_nd_tickers:
+        ph_exp = ",".join("?" * len(_expired_nd_tickers))
+        local_conn.execute(
+            f"DELETE FROM no_data_tickers WHERE ticker IN ({ph_exp})", _expired_nd_tickers,
+        )
+        local_conn.commit()
 
     # Query 2 — fetched_ranges (to detect coverage gaps per ticker)
     fr_rows = local_conn.execute(
@@ -1945,10 +2008,10 @@ def migrate(dry_run: bool = False, db_path: str = DB_PATH) -> None:
     if os.path.exists(nodata_path):
         with open(nodata_path) as f:
             nodata = json.load(f)
-        today = datetime.date.today().isoformat()
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
         conn.executemany(
             "INSERT OR IGNORE INTO no_data_tickers (ticker, noted_at) VALUES (?, ?)",
-            [(t, today) for t in nodata],
+            [(t, now_iso) for t in nodata],
         )
         conn.commit()
         print(f"Imported {len(nodata)} no-data tickers.")

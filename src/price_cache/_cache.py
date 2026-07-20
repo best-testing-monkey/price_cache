@@ -895,6 +895,9 @@ def _fetch_tiingo(
 
     Tiingo free tier only supports daily data.  Returns None for non-daily intervals.
     """
+    if not TIINGO_API_KEY:
+        _warn_no_key("Tiingo", "TIINGO_API_KEY", "tiingo_api_key")
+        return None
     interval_minutes = _yf_interval_to_minutes(interval)
     if interval_minutes != 1440:
         logger.debug("[PRICE_CACHE DEBUG] Tiingo does not support interval %s — skipping.", interval)
@@ -1288,6 +1291,21 @@ def _fetch_finnhub(
 # ---------------------------------------------------------------------------
 
 
+_no_key_warned: set[str] = set()
+
+
+def _warn_no_key(provider: str, env_var: str, config_key: str) -> None:
+    """Warn once per process that a provider is disabled for lack of an API key."""
+    if provider in _no_key_warned:
+        return
+    _no_key_warned.add(provider)
+    logger.warning(
+        "[PRICE_CACHE WARNING] No %s API key configured — %s source disabled. "
+        "Set the %s env var or '%s' in config.json (see README 'API Key Configuration').",
+        provider, provider, env_var, config_key,
+    )
+
+
 def _fetch_with_fallback(
     ticker: str, start: datetime.date, end: datetime.date, interval: str = "1d"
 ) -> Optional[pd.DataFrame]:
@@ -1308,6 +1326,8 @@ def _fetch_with_fallback(
             _fmp_record_call()
             return fallback
     else:
+        if not FMP_API_KEY:
+            _warn_no_key("FMP", "FMP_API_KEY", "fmp_api_key")
         logger.debug("[PRICE_CACHE DEBUG] %s: FMP skipped (no key or busy)", ticker)
 
     # Try Alpha Vantage
@@ -1317,6 +1337,8 @@ def _fetch_with_fallback(
             _av_record_call()
             return fallback
     else:
+        if not ALPHA_VANTAGE_API_KEY:
+            _warn_no_key("Alpha Vantage", "ALPHA_VANTAGE_API_KEY", "alpha_vantage_api_key")
         logger.debug("[PRICE_CACHE DEBUG] %s: Alpha Vantage skipped (no key or busy)", ticker)
 
     # Try EODHD
@@ -1326,6 +1348,8 @@ def _fetch_with_fallback(
             _eodhd_record_call()
             return fallback
     else:
+        if not EODHD_API_KEY:
+            _warn_no_key("EODHD", "EODHD_API_KEY", "eodhd_api_key")
         logger.debug("[PRICE_CACHE DEBUG] %s: EODHD skipped (no key or busy)", ticker)
 
     # Try Finnhub
@@ -1335,15 +1359,19 @@ def _fetch_with_fallback(
             _finnhub_record_call()
             return fallback
     else:
+        if not FINNHUB_API_KEY:
+            _warn_no_key("Finnhub", "FINNHUB_API_KEY", "finnhub_api_key")
         logger.debug("[PRICE_CACHE DEBUG] %s: Finnhub skipped (no key or busy)", ticker)
 
     # Try Tiingo (daily only)
-    if not _tiingo_is_busy(ticker):
+    if TIINGO_API_KEY and not _tiingo_is_busy(ticker):
         fallback = _fetch_tiingo(ticker, start, end, interval)
         if fallback is not None and not fallback.empty:
             return fallback
     else:
-        logger.debug("[PRICE_CACHE DEBUG] %s: Tiingo busy → Stooq", ticker)
+        if not TIINGO_API_KEY:
+            _warn_no_key("Tiingo", "TIINGO_API_KEY", "tiingo_api_key")
+        logger.debug("[PRICE_CACHE DEBUG] %s: Tiingo skipped (no key or busy) → Stooq", ticker)
         fallback = None
 
     # Try Stooq

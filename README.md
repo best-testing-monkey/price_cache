@@ -176,7 +176,7 @@ result = price_cache.fetch_bars_bulk_from_local([
 # "MSFT" absent from result → cache gap, fall back to get_price_data()
 ```
 
-Only tickers fully covered (no gaps) in the local cache are returned. Tickers absent from the result need to be fetched via `get_price_data()`. Returns `None` for delisted tickers.
+Only tickers whose entire requested range is fully covered (no gaps) by `fetched_ranges`/`prices` are included in the result. A ticker maps to `None` when its range is fully covered but genuinely has zero price rows (a confirmed-empty period, e.g. pre-IPO/delisted); a ticker is *absent* from the result dict when there's a coverage gap, and the caller should fall back to `get_price_data()`. This function does not consult `no_data_tickers` at all (see the note under that table below) — a marker for the ticker never withholds data that's actually cached, regardless of what range is being requested.
 
 ---
 
@@ -262,7 +262,17 @@ Tracks every date range that has been *attempted*, including empty periods (holi
 
 Primary key: `ticker`
 
-Tickers for which no data was ever found (delisted, pre-IPO). These are permanently skipped.
+Diagnostic audit trail only, as of 2026-08 — **not consulted by `get_price_data()` or
+`fetch_bars_bulk_from_local()`**. A row records "the most recent fetch attempt for this
+ticker found nothing at time X" (TTL `NO_DATA_TTL_SECONDS` = 1 hour, self-purged on
+next read once expired). It used to gate reads too: any row, however old the noted
+attempt, blocked the *entire* ticker for *every* future request regardless of date
+range. A real incident (2026-08) hit this — a ticker with 400k+ cached price rows
+returned `None` for a date range that had nothing to do with the marker at all. Gap
+detection for actual reads now comes exclusively from `fetched_ranges` (which already
+tracks known-empty sub-ranges at the correct per-range granularity via
+`_mark_fetched_empty`), so no ticker-wide gate is needed to avoid repeat network calls
+for genuinely empty periods.
 
 ### `ticker_lookup`
 

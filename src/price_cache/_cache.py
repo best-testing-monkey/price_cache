@@ -719,13 +719,25 @@ def _compute_gaps(
     start: datetime.date,
     end: datetime.date,
     interval_minutes: int = 1440,
-) -> list[tuple[datetime.date, datetime.date]] | None:
-    """Return sub-intervals of [start, end] not yet fetched for ticker at given interval."""
+) -> list[tuple[datetime.date, datetime.date]]:
+    """Return sub-intervals of [start, end] not yet fetched for ticker at given
+    interval.
+
+    Deliberately does NOT consult `no_data_tickers`/`_ticker_delisted` here.
+    That marker only ever meant "the most recent fetch attempt for SOME range
+    found nothing" — treating it as grounds to withhold data for a *different*,
+    already-cached range discarded real data (a real incident: 2026-08, a
+    ticker with 400k+ cached price rows returned None for a date range that
+    had nothing to do with the marker at all, because ANY row in
+    `no_data_tickers` used to block the entire ticker regardless of what was
+    actually being asked for). `fetched_ranges` (via `_mark_fetched_empty`)
+    already tracks known-empty sub-ranges at the correct per-range
+    granularity, so no separate ticker-wide gate is needed to avoid repeat
+    network calls for genuinely empty periods -- this function now always
+    delivers as much already-cached data as exists for the requested range.
+    """
     if not conn:
         return [(start, end)]
-
-    if _ticker_delisted(conn, ticker):
-        return None
 
     covered = _covered_intervals(conn, ticker, interval_minutes)
     gaps: list[tuple[datetime.date, datetime.date]] = []
@@ -1530,16 +1542,12 @@ def _get_price_data_tiered(
     remote_conn = _get_pg_conn()
 
     local_gaps = _compute_gaps(local_conn, ticker, start, end, interval_minutes)
-    if local_gaps is None:
-        return None
     if len(local_gaps) == 0:
         return _df_from_db(local_conn, ticker, start, end, interval_minutes)
 
     for gap_start, gap_end in local_gaps:
         # Tier 2: what does remote still lack for this gap?
         remote_gaps = _compute_gaps(remote_conn, ticker, gap_start, gap_end, interval_minutes)
-        if remote_gaps is None:
-            return None
 
         # Tier 3: fetch from API for anything remote doesn't have yet
         for api_start, api_end in remote_gaps:
@@ -1568,9 +1576,12 @@ def fetch_bars_bulk_from_local(
 
     This is a high-throughput bulk-read designed for batch workers that need
     price data for hundreds of tickers simultaneously.  It avoids N individual
-    round-trips by fetching all ``no_data_tickers``, all ``fetched_ranges``, and
-    all ``prices`` rows in three SQL queries regardless of how many tickers are
-    requested.
+    round-trips by fetching all ``fetched_ranges`` and all ``prices`` rows in
+    two SQL queries regardless of how many tickers are requested. Does NOT
+    consult ``no_data_tickers`` -- coverage is determined purely from
+    ``fetched_ranges``/``prices``, so a stale or unrelated no-data marker for
+    a ticker never withholds data that's genuinely cached (see
+    ``_compute_gaps``'s docstring for the incident that motivated this).
 
     Only tickers whose *entire* requested date range is fully covered by the
     local cache (no gaps) are included in the result.  Tickers absent from the
@@ -1587,7 +1598,8 @@ def fetch_bars_bulk_from_local(
         - **DataFrame** — OHLCV data with columns ``datetime`` (UTC-aware),
           ``open``, ``high``, ``low``, ``close``, ``volume``; sorted by
           ``datetime`` ascending.
-        - **None** — ticker is in ``no_data_tickers`` (delisted / no data).
+        - **None** — range is fully covered by the cache but contains zero
+          price rows (a confirmed-empty period, e.g. pre-IPO/delisted).
         - **Absent key** — local cache has gaps; caller must fall back to
           :func:`get_price_data`.
 
@@ -1619,27 +1631,7 @@ def fetch_bars_bulk_from_local(
     ph = ",".join("?" * len(tickers))
     iv = 1440  # daily
 
-    # Query 1 — delisted / no-data tickers.  Expired / legacy date-only
-    # markers are purged on sight (same TTL rule as _ticker_delisted) so a
-    # transient provider outage doesn't permanently poison a ticker here too.
-    nd_rows = local_conn.execute(
-        f"SELECT ticker, noted_at FROM no_data_tickers WHERE ticker IN ({ph})", tickers,
-    ).fetchall()
-    delisted: set[str] = set()
-    _expired_nd_tickers: list[str] = []
-    for _nd_ticker, _nd_noted_at in nd_rows:
-        if _no_data_marker_expired(_nd_noted_at):
-            _expired_nd_tickers.append(_nd_ticker)
-        else:
-            delisted.add(_nd_ticker)
-    if _expired_nd_tickers:
-        ph_exp = ",".join("?" * len(_expired_nd_tickers))
-        local_conn.execute(
-            f"DELETE FROM no_data_tickers WHERE ticker IN ({ph_exp})", _expired_nd_tickers,
-        )
-        local_conn.commit()
-
-    # Query 2 — fetched_ranges (to detect coverage gaps per ticker)
+    # Query 1 — fetched_ranges (to detect coverage gaps per ticker)
     fr_rows = local_conn.execute(
         f"SELECT ticker, fetched_from, fetched_to FROM fetched_ranges"
         f" WHERE ticker IN ({ph}) AND interval_minutes=? ORDER BY ticker, fetched_from",
@@ -1652,7 +1644,7 @@ def fetch_bars_bulk_from_local(
         )
 
     # Determine which tickers are fully covered for their requested range
-    covered: set[str] = set(delisted)  # delisted = handled (will return None)
+    covered: set[str] = set()
     for ticker, start, end in tickers_and_ranges:
         if ticker in covered:
             continue
@@ -1676,24 +1668,25 @@ def fetch_bars_bulk_from_local(
         if not gap:
             covered.add(ticker)
 
-    non_delisted_covered = sorted(covered - delisted)
-    result: dict[str, pd.DataFrame | None] = {t: None for t in delisted if t in covered}
+    result: dict[str, pd.DataFrame | None] = {}
 
-    if non_delisted_covered:
-        # Query 3 — price rows for all covered tickers in one shot
+    if covered:
+        # Query 2 — price rows for all covered tickers in one shot
+        covered_sorted = sorted(covered)
         ranges_for_covered = [
-            (s, e) for tkr, s, e in tickers_and_ranges if tkr in covered and tkr not in delisted
+            (s, e) for tkr, s, e in tickers_and_ranges if tkr in covered
         ]
         global_min = min(s for s, _ in ranges_for_covered)
         global_max = max(e for _, e in ranges_for_covered)
 
-        ph2 = ",".join("?" * len(non_delisted_covered))
+        ph2 = ",".join("?" * len(covered_sorted))
         pr_rows = local_conn.execute(
             f"SELECT ticker, date, open, high, low, close, volume"
             f" FROM prices WHERE ticker IN ({ph2})"
             f" AND date >= ? AND date <= ? AND interval_minutes=?"
             f" ORDER BY ticker, date",
-            (*non_delisted_covered, global_min.isoformat(), global_max.isoformat(), iv),
+            (*covered_sorted, global_min.isoformat(),
+             global_max.isoformat(), iv),
         ).fetchall()
 
         prices_by: dict[str, list] = {}
@@ -1701,7 +1694,7 @@ def fetch_bars_bulk_from_local(
             prices_by.setdefault(tkr, []).append((dt_s, o, h, l, c, v))
 
         for ticker, start, end in tickers_and_ranges:
-            if ticker not in covered or ticker in delisted:
+            if ticker not in covered:
                 continue
             s_iso, e_iso = start.isoformat(), end.isoformat()
             rows = [r for r in prices_by.get(ticker, []) if s_iso <= r[0] <= e_iso]
@@ -1761,8 +1754,10 @@ def get_price_data(
         Returns ``None`` when:
 
         - *ticker* is blank or not a string.
-        - The ticker is recorded as delisted / no-data.
-        - No price data could be fetched from any provider.
+        - No price data exists for the requested range from any provider
+          (already-cached data for OTHER ranges is unaffected -- a ticker
+          with a `no_data_tickers` marker for one period still returns
+          whatever is genuinely cached for a different period).
 
     Raises:
         ValueError: If *interval* is not one of the supported strings.
@@ -1794,8 +1789,6 @@ def get_price_data(
     # for the same (ticker, period, interval) — including periods that genuinely have no
     # data (delisted, pre-IPO, holidays, etc.).
     gaps = _compute_gaps(conn, ticker, start, end, interval_minutes)
-    if gaps is None:
-        return None
 
     for gap_start, gap_end in gaps:
         hist = _fetch_with_fallback(ticker, gap_start, gap_end, interval)

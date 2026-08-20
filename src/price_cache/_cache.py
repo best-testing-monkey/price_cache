@@ -546,18 +546,33 @@ def _migrate_schema(conn) -> None:
         row = conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()
         version = row[0] if row and row[0] is not None else 0
         if version == 0:
-            conn.execute("INSERT OR IGNORE INTO _schema_version VALUES (?)", (3,))
+            conn.execute("INSERT OR IGNORE INTO _schema_version VALUES (?)", (4,))
             conn.commit()
-            logger.debug("[PRICE_CACHE DEBUG] PostgreSQL DB initialised at schema v3.")
+            logger.debug("[PRICE_CACHE DEBUG] PostgreSQL DB initialised at schema v4.")
+            return
+        if version < 4:
+            # v3→v4: sub-daily rows written before the crypto tz fix stored
+            # yfinance's UTC index mislabeled as America/New_York (see
+            # _fetch_yfinance). Purge them so they get correctly re-fetched;
+            # daily-or-longer rows are unaffected and kept.
+            try:
+                conn.execute("DELETE FROM prices WHERE interval_minutes < 1440")
+                conn.execute("DELETE FROM fetched_ranges WHERE interval_minutes < 1440")
+                conn.execute("INSERT OR IGNORE INTO _schema_version VALUES (?)", (4,))
+                conn.commit()
+                logger.debug("[PRICE_CACHE DEBUG] PostgreSQL schema migrated to v4 "
+                             "(stale sub-daily cache purged).")
+            except Exception as exc:
+                logger.warning("[PRICE_CACHE WARNING] Schema migration to v4 failed: %s", exc)
         return
 
     version = conn.execute("SELECT MAX(version) FROM _schema_version").fetchone()[0] or 0
 
     if version == 0:
-        # Brand-new DB: v3 schema was already created by _init_schema.
-        conn.execute("INSERT INTO _schema_version VALUES (3)")
+        # Brand-new DB: v4 schema was already created by _init_schema.
+        conn.execute("INSERT INTO _schema_version VALUES (4)")
         conn.commit()
-        logger.debug("[PRICE_CACHE DEBUG] New DB initialised at schema v3.")
+        logger.debug("[PRICE_CACHE DEBUG] New DB initialised at schema v4.")
         return
 
     if version < 2:
@@ -634,6 +649,23 @@ def _migrate_schema(conn) -> None:
             logger.debug("[PRICE_CACHE DEBUG] Schema migrated to v3.")
         except Exception as exc:
             logger.warning("[PRICE_CACHE WARNING] Schema migration to v3 failed: %s", exc)
+
+    if version < 4:
+        # v3→v4: sub-daily rows written before the crypto tz fix stored
+        # yfinance's UTC index mislabeled as America/New_York (see
+        # _fetch_yfinance). Purge them so they get correctly re-fetched;
+        # daily-or-longer rows are unaffected and kept.
+        try:
+            conn.executescript("""
+                DELETE FROM prices WHERE interval_minutes < 1440;
+                DELETE FROM fetched_ranges WHERE interval_minutes < 1440;
+                INSERT OR IGNORE INTO _schema_version VALUES (4);
+            """)
+            conn.commit()
+            logger.debug("[PRICE_CACHE DEBUG] Schema migrated to v4 "
+                         "(stale sub-daily cache purged).")
+        except Exception as exc:
+            logger.warning("[PRICE_CACHE WARNING] Schema migration to v4 failed: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -895,8 +927,16 @@ def _fetch_yfinance(
         # Daily, weekly, monthly — store as date only
         hist.index = pd.to_datetime(hist.index).normalize().tz_localize(None)
     else:
-        # Intraday — keep the local time, strip timezone
-        hist.index = pd.to_datetime(hist.index).tz_localize(None)
+        # Intraday — yfinance returns tz-aware timestamps in the asset's
+        # *native* timezone: America/New_York for US equities, but UTC for
+        # 24/7 assets like crypto. Convert to NY before stripping the tz so
+        # the naive value stored actually represents NY wall-clock time
+        # (matching the documented get_price_data() contract) instead of
+        # silently mislabeling UTC values as if they were already NY-local.
+        idx = pd.to_datetime(hist.index)
+        if idx.tz is not None:
+            idx = idx.tz_convert("America/New_York").tz_localize(None)
+        hist.index = idx
     return hist, False
 
 
@@ -1489,6 +1529,29 @@ def _mark_fetched_empty(
 # Read from DB → DataFrame  (same format as old parquet cache)
 # ---------------------------------------------------------------------------
 
+def _localize_ny(naive: pd.Series) -> pd.Series:
+    """Localize a naive wall-clock Series to America/New_York, tolerating a
+    missing DST fall-back duplicate.
+
+    ``ambiguous="infer"`` needs the repeated wall-clock hour to appear twice
+    (once pre-transition, once post) to tell which is which. For 24/7 assets
+    (crypto) whose intraday bars share a (ticker, date, interval_minutes)
+    primary key, ``INSERT OR REPLACE`` collapses that duplicate at write
+    time -- only the later (post-transition, standard-time) row survives --
+    so on read only one occurrence remains and ``infer`` raises. Fall back to
+    ``ambiguous=False`` (standard time), matching whichever row actually won
+    the write-time collision.
+    """
+    try:
+        return naive.dt.tz_localize(
+            "America/New_York", nonexistent="shift_forward", ambiguous="infer"
+        )
+    except ValueError:
+        return naive.dt.tz_localize(
+            "America/New_York", nonexistent="shift_forward", ambiguous=False
+        )
+
+
 def _df_from_db(
     conn: sqlite3.Connection | _PGConn | None,
     ticker: str,
@@ -1512,9 +1575,7 @@ def _df_from_db(
     df = pd.DataFrame(rows, columns=[
         "Date", "Open", "High", "Low", "Close",
         "Volume", "Dividends", "Stock Splits", "market_cap"])
-    df["Date"] = pd.to_datetime(df["Date"]).dt.tz_localize(
-        "America/New_York", nonexistent="shift_forward", ambiguous="infer"
-    )
+    df["Date"] = _localize_ny(pd.to_datetime(df["Date"]))
     df.set_index("Date", inplace=True)
     return df
 
@@ -1702,13 +1763,7 @@ def fetch_bars_bulk_from_local(
                 result[ticker] = None
             else:
                 df = pd.DataFrame(rows, columns=["datetime", "open", "high", "low", "close", "volume"])
-                df["datetime"] = (
-                    pd.to_datetime(df["datetime"])
-                    .dt.tz_localize(
-                        "America/New_York", nonexistent="shift_forward", ambiguous="infer"
-                    )
-                    .dt.tz_convert("UTC")
-                )
+                df["datetime"] = _localize_ny(pd.to_datetime(df["datetime"])).dt.tz_convert("UTC")
                 df = df.sort_values("datetime").reset_index(drop=True)
                 result[ticker] = df
 
